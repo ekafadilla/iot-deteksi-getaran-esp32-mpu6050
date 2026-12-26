@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Monitoring Getaran Tanah — ESP32 &amp; MPU6050</title>
+  <meta name="description" content="Dashboard web real-time sistem deteksi getaran tanah berbasis IoT menggunakan ESP32 dan sensor MPU6050." />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="app-shell">
+    <!-- Bar Koneksi & Kontrol Cepat -->
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-title">Sistem Monitoring Getaran IoT</span>
+        <span class="brand-sub">ESP32 + Sensor MPU6050 (I2C) &bull; Berbasis Website</span>
+      </div>
+
+      <div class="connection-bar">
+        <div class="input-group" title="Masukkan alamat IP ESP32 pada jaringan Wi-Fi yang sama">
+          <span class="input-prefix">http://</span>
+          <input id="espHostInput" class="ip-input" type="text" placeholder="192.168.1.50" aria-label="Alamat IP ESP32" />
+        </div>
+        <button id="btnConnect" class="btn btn-primary" type="button">Hubungkan</button>
+        <button id="btnSoundToggle" class="btn btn-sound" type="button" aria-pressed="false">Suara: Mati</button>
+      </div>
+    </header>
+
+    <!-- Banner Status Utama -->
+    <section id="statusBanner" class="status-banner" data-state="OFFLINE" aria-live="polite">
+      <div class="status-left">
+        <h1 id="statusTitle" class="status-title">TIDAK TERHUBUNG</h1>
+        <p id="statusDesc" class="status-desc">Pastikan perangkat dan ESP32 berada di jaringan WiFi yang sama.</p>
+      </div>
+      <div class="status-right">
+        <div class="rms-value-wrap">
+          <span id="rmsValue" class="rms-value">0.000</span>
+          <span class="rms-unit">g</span>
+        </div>
+        <span class="rms-caption">level getaran (RMS)</span>
+      </div>
+    </section>
+
+    <!-- Panel Grafik Real-Time (60 Data Terakhir) -->
+    <section class="panel" aria-label="Grafik getaran real-time">
+      <div class="panel-header">
+        <h2 class="panel-title">Grafik getaran (60 data terakhir)</h2>
+        <span id="sampleInfo" class="panel-meta">Interval 500 ms &bull; Resultan A: 0.000 g</span>
+      </div>
+
+      <div class="chart-container">
+        <canvas id="vibrationChart" aria-label="Grafik garis level getaran dalam satuan g"></canvas>
+      </div>
+
+      <div class="chart-legend">
+        <div class="legend-items">
+          <span class="legend-item"><span class="swatch swatch-safe"></span>Aman</span>
+          <span class="legend-item"><span class="swatch swatch-warn"></span>Waspada</span>
+          <span class="legend-item"><span class="swatch swatch-danger"></span>Bahaya</span>
+        </div>
+        <span id="lastUpdateText" class="panel-meta">Belum ada data</span>
+      </div>
+    </section>
+
+    <!-- Panel Detail Data Sensor -->
+    <section class="panel" aria-label="Detail data sensor MPU6050">
+      <div class="panel-header">
+        <h2 class="panel-title">Data sensor</h2>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <span class="metric-label">Puncak (maks)</span>
+          <span class="metric-value"><span id="valPeak">0.000</span><span class="metric-unit">g</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Percepatan X</span>
+          <span class="metric-value"><span id="valAx">0.00</span><span class="metric-unit">g</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Percepatan Y</span>
+          <span class="metric-value"><span id="valAy">0.00</span><span class="metric-unit">g</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Percepatan Z</span>
+          <span class="metric-value"><span id="valAz">0.00</span><span class="metric-unit">g</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Batas waspada</span>
+          <span class="metric-value"><span id="valWarn">-</span><span class="metric-unit">g</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Batas bahaya</span>
+          <span class="metric-value"><span id="valDanger">-</span><span class="metric-unit">g</span></span>
+        </div>
+      </div>
+
+      <div class="sensor-footer">
+        <div class="conn-status">
+          <span id="connDot" class="status-dot"></span>
+          <span id="connText">Koneksi ke ESP32 terputus</span>
+        </div>
+        <div class="sensor-actions">
+          <button id="btnResetPeak" class="btn btn-sm" type="button">Reset Puncak</button>
+          <button id="btnCalibrate" class="btn btn-sm" type="button">Kalibrasi Nol ESP32</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel Kalibrasi Threshold & Riwayat Peringatan Website -->
+    <section class="lower-grid">
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Kalibrasi Batas Threshold</h2>
+        </div>
+        <form id="configForm" class="config-form">
+          <div class="field-row">
+            <div class="field">
+              <label for="inputWarn">Batas Waspada (g)</label>
+              <input id="inputWarn" type="number" step="0.01" min="0.01" max="2.00" value="0.05" required />
+            </div>
+            <div class="field">
+              <label for="inputDanger">Batas Bahaya (g)</label>
+              <input id="inputDanger" type="number" step="0.01" min="0.02" max="4.00" value="0.15" required />
+            </div>
+          </div>
+          <button class="btn btn-primary" type="submit">Simpan Batas Threshold</button>
+          <div id="configFeedback" class="config-feedback" aria-live="polite"></div>
+        </form>
+      </article>
+
+      <article class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Riwayat Peringatan Getaran</h2>
+            <span id="dbStatsBadge" class="panel-meta">Database: menunggu koneksi...</span>
+          </div>
+          <div class="sensor-actions">
+            <button id="btnExportCsv" class="btn btn-sm" type="button">Export CSV</button>
+            <button id="btnClearLog" class="btn btn-sm" type="button">Hapus Riwayat</button>
+          </div>
+        </div>
+        <ul id="alertList" class="alert-list">
+          <li class="alert-empty">Belum ada kejadian getaran melewati batas threshold.</li>
+        </ul>
+      </article>
+    </section>
+
+    <footer class="disclaimer">
+      Prototipe pemantauan getaran lokal berbasis IoT (Kelompok Cemara &bull; D3 Teknik Informatika, Politeknik Negeri Indramayu). Alat ini tidak memprediksi gempa bumi dan tidak menggantikan informasi resmi BMKG.
+    </footer>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
