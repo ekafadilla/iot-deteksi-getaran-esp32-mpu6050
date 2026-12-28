@@ -44,11 +44,11 @@
 #include "web_page.h"
 
 // ==================== KONFIGURASI WI-FI, MQTT & SERVER XAMPP ====================
-const char* WIFI_SSID         = "5k 1Gb";
-const char* WIFI_PASSWORD     = "123456789";
+const char* WIFI_SSID         = "Mahasiswa";
+const char* WIFI_PASSWORD     = "@Polindra2026";
 const char* MDNS_HOSTNAME     = "getaran-esp32";  // Akses via http://getaran-esp32.local
 // Isi dengan IP Laptop/PC yang menjalankan XAMPP (cek lewat 'ipconfig' di CMD):
-const char* SERVER_INGEST_URL = "http://10.102.158.50/getaran_iot/web/api/ingest.php";
+const char* SERVER_INGEST_URL = "http://10.0.162.165/getaran_iot/web/api/ingest.php";
 
 // Broker MQTT publik (gratis, langsung jalan tanpa install broker lokal)
 const char* MQTT_BROKER          = "broker.emqx.io";

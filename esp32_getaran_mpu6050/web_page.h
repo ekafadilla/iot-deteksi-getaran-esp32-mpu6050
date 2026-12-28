@@ -674,7 +674,7 @@ body {
           <input id="espHostInput" class="ip-input" type="text" placeholder="192.168.1.50" aria-label="Alamat IP ESP32" />
         </div>
         <button id="btnConnect" class="btn btn-primary" type="button">Hubungkan</button>
-        <button id="btnSoundToggle" class="btn btn-sound" type="button" aria-pressed="false">Suara: Mati</button>
+        <button id="btnSoundToggle" class="btn btn-sound active" type="button" aria-pressed="true">Suara: Klik untuk aktifkan</button>
       </div>
     </header>
 
@@ -821,7 +821,7 @@ body {
     peak: 0,
     lastStatus: "OFFLINE",
     lastAlertTs: 0,
-    soundEnabled: false,
+    soundEnabled: true,
     pollTimer: null,
     alertLogs: [],
   };
@@ -889,6 +889,77 @@ body {
       // Abaikan jika browser memblokir autoplay audio
     }
   }
+
+  /* ================= ALARM & NOTIFIKASI BAHAYA ================= */
+  let audioUnlocked = false;
+  let toastTimer = null;
+
+  function playSiren() {
+    if (!state.soundEnabled || !audioCtx || audioCtx.state !== "running") return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = "square";
+    for (let i = 0; i < 4; i++) {
+      osc.frequency.setValueAtTime(960, now + i * 0.5);
+      osc.frequency.setValueAtTime(640, now + i * 0.5 + 0.25);
+    }
+    gain.gain.setValueAtTime(0.25, now);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 2);
+  }
+
+  function showDangerToast(message) {
+    let box = document.getElementById("dangerToast");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "dangerToast";
+      box.setAttribute("role", "alert");
+      box.style.cssText = "position:fixed;top:16px;right:16px;z-index:9999;max-width:min(360px,calc(100vw - 32px));padding:16px;border-radius:12px;background:#b91c1c;color:#fff;box-shadow:0 8px 30px rgba(0,0,0,.5);font-weight:600;";
+      const text = document.createElement("div");
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "Tutup";
+      close.style.cssText = "margin-top:10px;padding:6px 14px;border:0;border-radius:8px;background:#fff;color:#991b1b;font-weight:700;cursor:pointer;";
+      close.addEventListener("click", () => { box.style.display = "none"; });
+      box.append(text, close);
+      document.body.appendChild(box);
+    }
+    box.firstChild.textContent = message;
+    box.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { box.style.display = "none"; }, 10000);
+  }
+
+  function alarmBahaya(rms) {
+    const message = "BAHAYA! Getaran kuat " + rms.toFixed(3) + " g (" + new Date().toLocaleTimeString("id-ID") + ")";
+    showDangerToast("⚠️ " + message);
+    playSiren();
+    if (navigator.vibrate) navigator.vibrate([300, 100, 300]);
+    if ("Notification" in window && Notification.permission === "granted") {
+      try {
+        new Notification("Peringatan Getaran", { body: message, tag: "getaran-bahaya", renotify: true });
+      } catch (_) {}
+    }
+  }
+
+  // Browser baru mengizinkan suara & notifikasi setelah halaman diklik
+  document.addEventListener("click", () => {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtor) {
+      if (!audioCtx) audioCtx = new AudioCtor();
+      audioCtx.resume();
+    }
+    if ("Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+    const btn = document.getElementById("btnSoundToggle");
+    btn.textContent = state.soundEnabled ? "Suara: Aktif" : "Suara: Mati";
+  });
 
   function detectDefaultHost() {
     const saved = localStorage.getItem("esp32_host");
@@ -970,7 +1041,8 @@ body {
     state.alertLogs.unshift({ status, rms, timeStr });
     if (state.alertLogs.length > 25) state.alertLogs.pop();
     renderAlertLogs();
-    playAlertBeep(status === "BAHAYA");
+    if (status === "BAHAYA") alarmBahaya(rms);
+      else playAlertBeep(false);
   }
 
   function renderAlertLogs() {
@@ -1312,7 +1384,8 @@ body {
   });
 
   el.btnSoundToggle.addEventListener("click", () => {
-    state.soundEnabled = !state.soundEnabled;
+    // Klik pertama hanya membuka izin suara, tidak mematikannya
+    state.soundEnabled = audioUnlocked ? !state.soundEnabled : true;
     el.btnSoundToggle.classList.toggle("active", state.soundEnabled);
     el.btnSoundToggle.setAttribute("aria-pressed", String(state.soundEnabled));
     el.btnSoundToggle.textContent = state.soundEnabled ? "Suara: Aktif" : "Suara: Mati";
