@@ -1,25 +1,34 @@
 /*
  * ============================================================================
  * SISTEM DETEKSI GETARAN TANAH SEBAGAI INDIKATOR AKTIVITAS SEISMIK
- * BERBASIS IoT MENGGUNAKAN ESP32 DAN SENSOR MPU6050 BERBASIS WEBSITE
+ * BERBASIS IoT MENGGUNAKAN ESP32, ADXL345, OLED SSD1306 & MYSQL (PHPMYADMIN)
  * ============================================================================
  * Kelompok Cemara — D3 Teknik Informatika, Politeknik Negeri Indramayu (2026)
  *
- * Mapping Pin Wajib (Komunikasi I2C):
- *   MPU6050 VCC  -->  ESP32 3V3      (Kabel Merah)
- *   MPU6050 GND  -->  ESP32 GND      (Kabel Hitam)
- *   MPU6050 SDA  -->  ESP32 GPIO 21  (Kabel Biru)
- *   MPU6050 SCL  -->  ESP32 GPIO 22  (Kabel Kuning)
+ * Mapping Pin Wajib (2 Jalur I2C Terpisah — Tidak Perlu Gabung Kabel SDA/SCL):
+ *   OLED VCC     -->  ESP32 3V3      (atau rel + merah breadboard)
+ *   OLED GND     -->  ESP32 GND      (atau rel - biru breadboard)
+ *   OLED SDA     -->  ESP32 GPIO 21  (D21 — Wire / I2C0, alamat 0x3C)
+ *   OLED SCL     -->  ESP32 GPIO 22  (D22 — Wire / I2C0, alamat 0x3C)
  *
- * Library yang diperlukan di Arduino IDE:
- *   1. Board ESP32 by Espressif Systems (sudah termasuk WiFi, WebServer, ESPmDNS, Wire)
- *   2. MPU6050 by Electronic Cats (install via Library Manager)
+ *   ADXL345 VCC  -->  ESP32 3V3      (atau rel + merah breadboard / VIN)
+ *   ADXL345 GND  -->  ESP32 GND      (pin GND satunya / rel - biru breadboard)
+ *   ADXL345 SDA  -->  ESP32 GPIO 18  (D18 — Wire1 / I2C1, alamat 0x53)
+ *   ADXL345 SCL  -->  ESP32 GPIO 19  (D19 — Wire1 / I2C1, alamat 0x53)
+ *   (Pin CS, SDO, INT1, INT2 tidak perlu disambung; CS opsional ke 3V3)
+ *
+ * Library yang diperlukan di Arduino IDE (install via Library Manager):
+ *   1. Board ESP32 by Espressif Systems (WiFi, WebServer, HTTPClient, ESPmDNS, Wire)
+ *   2. Adafruit SSD1306 by Adafruit
+ *   3. Adafruit GFX Library by Adafruit
+ *   4. PubSubClient by Nick O'Leary (untuk komunikasi MQTT dua arah)
+ *   (ADXL345 dibaca langsung via I2C/Wire1 — tidak perlu install library tambahan!)
  *
  * Cara Penggunaan:
- *   1. Ubah WIFI_SSID dan WIFI_PASSWORD sesuai jaringan Wi-Fi Anda.
+ *   1. Ubah WIFI_SSID, WIFI_PASSWORD, dan SERVER_INGEST_URL sesuai IP laptop XAMPP Anda.
  *   2. Pilih Board: "ESP32 Dev Module" & Port COM yang sesuai di Arduino IDE.
- *   3. Upload kode, lalu buka Serial Monitor (115200 baud) untuk melihat alamat IP ESP32.
- *   4. Buka http://<IP_ESP32> atau http://getaran-esp32.local di browser laptop/smartphone.
+ *   3. Upload kode, lalu lihat status berita getaran langsung di layar OLED,
+ *      kontrol via MQTT dari Dashboard Website, dan cek histori di phpMyAdmin.
  * ============================================================================
  */
 
@@ -28,25 +37,48 @@
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <ESPmDNS.h>
-#include <MPU6050.h>
+#include <PubSubClient.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <math.h>
 #include "web_page.h"
 
-// ==================== KONFIGURASI WI-FI (UBAH SESUAI JARINGAN) ====================
-const char* WIFI_SSID         = "NAMA_WIFI_ANDA";
-const char* WIFI_PASSWORD     = "PASSWORD_WIFI_ANDA";
+// ==================== KONFIGURASI WI-FI, MQTT & SERVER XAMPP ====================
+const char* WIFI_SSID         = "5k 1Gb";
+const char* WIFI_PASSWORD     = "123456789";
 const char* MDNS_HOSTNAME     = "getaran-esp32";  // Akses via http://getaran-esp32.local
-// Opsional: isi URL server database Python (misal "http://192.168.1.10:8080/api/ingest")
-// Biarkan kosong "" jika ESP32 dijalankan berdiri sendiri tanpa server database.
-const char* SERVER_INGEST_URL = "";
+// Isi dengan IP Laptop/PC yang menjalankan XAMPP (cek lewat 'ipconfig' di CMD):
+const char* SERVER_INGEST_URL = "http://10.102.158.50/getaran_iot/web/api/ingest.php";
 
-// ==================== KONFIGURASI PIN HARDWARE ====================
-#define I2C_SDA_PIN 21
-#define I2C_SCL_PIN 22
-#define LED_STATUS_PIN 2  // LED onboard ESP32 (tidak perlu kabel tambahan)
+// Broker MQTT publik (gratis, langsung jalan tanpa install broker lokal)
+const char* MQTT_BROKER          = "broker.emqx.io";
+const uint16_t MQTT_PORT         = 1883;
+const char* MQTT_TOPIC_TELEMETRY = "cemara/getaran/telemetry";
+const char* MQTT_TOPIC_STATUS    = "cemara/getaran/status";
+const char* MQTT_TOPIC_CMD       = "cemara/getaran/cmd";
 
-// ==================== PARAMETER SAMPLING & DETEKSI ====================
-const float ACCEL_SCALE_LSB_PER_G   = 16384.0f;  // Default sensitivitas MPU6050 ±2g
+// ==================== KONFIGURASI PIN HARDWARE & OLED ====================
+#define OLED_SDA_PIN   21   // I2C 0 (Wire) khusus OLED SSD1306
+#define OLED_SCL_PIN   22
+#define ADXL_SDA_PIN   18   // I2C 1 (Wire1) khusus ADXL345
+#define ADXL_SCL_PIN   19
+#define LED_STATUS_PIN 2    // LED onboard ESP32 (tidak perlu kabel tambahan)
+
+#define SCREEN_WIDTH   128  // Lebar OLED SSD1306 (piksel)
+#define SCREEN_HEIGHT  64   // Tinggi OLED SSD1306 (piksel) — ubah ke 32 jika pakai OLED 128x32
+#define OLED_RESET     -1   // Reset pin (-1 jika berbagi pin reset ESP32)
+#define OLED_I2C_ADDR  0x3C // Alamat I2C umum OLED 0.96" SSD1306 (coba 0x3D jika tidak tampil)
+
+// ==================== PARAMETER SAMPLING & DETEKSI (ADXL345) ====================
+#define ADXL345_ADDR_PRIMARY  0x53  // Alamat default saat SDO GND/kosong
+#define ADXL345_ADDR_ALT      0x1D  // Alamat alternatif jika SDO ke 3V3
+#define ADXL345_REG_DEVID     0x00  // Nilai wajib: 0xE5
+#define ADXL345_REG_BW_RATE   0x2C
+#define ADXL345_REG_POWER_CTL 0x2D
+#define ADXL345_REG_DATA_FMT  0x31
+#define ADXL345_REG_DATAX0    0x32
+
+const float ACCEL_SCALE_LSB_PER_G   = 256.0f;    // ADXL345 FULL_RES ±2g = 256 LSB/g (~3.9 mg/LSB)
 const unsigned long SAMPLE_MS       = 20;        // 50 Hz sampling rate
 const int WINDOW_SAMPLES            = 25;        // 25 sampel x 20 ms = 500 ms per pembaruan RMS
 const int HISTORY_SIZE              = 60;        // 60 data terakhir (~30 detik)
@@ -57,11 +89,22 @@ float warnThreshold   = 0.05f;  // >= 0.05 g -> WASPADA
 float dangerThreshold = 0.15f;  // >= 0.15 g -> BAHAYA
 
 // ==================== OBJEK & VARIABEL GLOBAL ====================
-MPU6050 mpu;
+uint8_t adxlAddr = ADXL345_ADDR_PRIMARY;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 WebServer server(80);
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
 
-bool sensorReady = false;
-float baselineG  = 1.00f;  // Nilai gravitasi rata-rata saat sensor diam (~1.00 g)
+bool sensorReady  = false;
+bool oledReady    = false;
+bool lastDbSyncOk = false;
+bool oledBlink    = false;
+float baselineG   = 1.00f;  // Nilai gravitasi rata-rata saat sensor diam (~1.00 g)
+
+// Kontrol jarak jauh via MQTT (pesan berita custom & mode tes alarm)
+String customOledMsg = "";
+String testAlarmMode = "";   // "", "WASPADA", atau "BAHAYA"
+unsigned long lastMqttReconnect = 0;
 
 // Pembacaan terbaru
 float latestAx        = 0.0f;
@@ -88,6 +131,56 @@ unsigned long lastLedToggle  = 0;
 bool ledState                = false;
 unsigned long lastWifiCheck  = 0;
 
+// ==================== DRIVER I2C RINGAN UNTUK ADXL345 (Wire1: GPIO 18 & 19) ====================
+void adxlWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire1.beginTransmission(addr);
+  Wire1.write(reg);
+  Wire1.write(val);
+  Wire1.endTransmission();
+}
+
+uint8_t adxlReadReg(uint8_t addr, uint8_t reg) {
+  Wire1.beginTransmission(addr);
+  Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return 0x00;
+  Wire1.requestFrom(addr, (uint8_t)1);
+  return Wire1.available() ? Wire1.read() : 0x00;
+}
+
+bool initADXL345() {
+  uint8_t candidates[2] = { ADXL345_ADDR_PRIMARY, ADXL345_ADDR_ALT };
+  for (int i = 0; i < 2; i++) {
+    uint8_t devId = adxlReadReg(candidates[i], ADXL345_REG_DEVID);
+    if (devId == 0xE5) {
+      adxlAddr = candidates[i];
+      adxlWriteReg(adxlAddr, ADXL345_REG_BW_RATE, 0x0A);   // 100 Hz output data rate
+      adxlWriteReg(adxlAddr, ADXL345_REG_DATA_FMT, 0x08);  // FULL_RES, range ±2g (256 LSB/g)
+      adxlWriteReg(adxlAddr, ADXL345_REG_POWER_CTL, 0x08); // Measure mode aktif
+      return true;
+    }
+  }
+  return false;
+}
+
+bool readADXL345Raw(int16_t &rx, int16_t &ry, int16_t &rz) {
+  Wire1.beginTransmission(adxlAddr);
+  Wire1.write(ADXL345_REG_DATAX0);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom(adxlAddr, (uint8_t)6) != 6) return false;
+
+  uint8_t x0 = Wire1.read();
+  uint8_t x1 = Wire1.read();
+  uint8_t y0 = Wire1.read();
+  uint8_t y1 = Wire1.read();
+  uint8_t z0 = Wire1.read();
+  uint8_t z1 = Wire1.read();
+
+  rx = (int16_t)((x1 << 8) | x0);
+  ry = (int16_t)((y1 << 8) | y0);
+  rz = (int16_t)((z1 << 8) | z0);
+  return true;
+}
+
 // ==================== FUNGSI BANTUAN ====================
 void addCorsHeaders() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -104,6 +197,9 @@ void pushHistory(float rmsVal) {
 }
 
 String classifyStatus(float rmsVal) {
+  if (testAlarmMode == "BAHAYA") return "BAHAYA";
+  if (testAlarmMode == "WASPADA") return "WASPADA";
+
   if (rmsVal >= dangerThreshold) {
     lastDangerTime = millis();
     return "BAHAYA";
@@ -118,25 +214,147 @@ String classifyStatus(float rmsVal) {
   return "AMAN";
 }
 
+// ==================== FUNGSI TAMPILAN OLED (PENUNJUK BERITA) ====================
+void oledShowMessage(const char* title, const char* line1, const char* line2 = "") {
+  if (!oledReady) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println(title);
+  display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
+
+  display.setCursor(0, 20);
+  display.println(line1);
+  if (line2[0] != '\0') {
+    display.setCursor(0, 34);
+    display.println(line2);
+  }
+  display.display();
+}
+
+void updateOledDisplay() {
+  if (!oledReady) return;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // 1. Header atas: Judul + Status WiFi/DB
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("GETARAN IoT");
+
+  display.setCursor(74, 0);
+  if (WiFi.status() == WL_CONNECTED) {
+    if (mqttClient.connected() && lastDbSyncOk) {
+      display.print("MQ+DB");
+    } else if (mqttClient.connected()) {
+      display.print("MQ:OK");
+    } else if (lastDbSyncOk) {
+      display.print("DB:OK");
+    } else {
+      display.print("WF:OK");
+    }
+  } else {
+    display.print("WF:--");
+  }
+  display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
+
+  // 2. Kotak Status Utama (Penunjuk Berita)
+  if (!sensorReady) {
+    display.setTextSize(1);
+    display.setCursor(8, 22);
+    display.println("SENSOR ADXL345 ERROR");
+    display.setCursor(8, 36);
+    display.println("Cek kabel SDA/SCL!");
+    display.display();
+    return;
+  }
+
+  const char* beritaLine = "Kondisi Normal";
+  if (currentStatus == "BAHAYA") {
+    oledBlink = !oledBlink;
+    if (oledBlink) {
+      display.fillRect(0, 13, SCREEN_WIDTH, 20, SSD1306_WHITE);
+      display.setTextColor(SSD1306_BLACK);
+    } else {
+      display.drawRect(0, 13, SCREEN_WIDTH, 20, SSD1306_WHITE);
+      display.setTextColor(SSD1306_WHITE);
+    }
+    display.setTextSize(2);
+    display.setCursor(16, 16);
+    display.print("BAHAYA!!");
+    display.setTextColor(SSD1306_WHITE);
+    beritaLine = "AWAS! SEGERA EVAKUASI";
+  } else if (currentStatus == "WASPADA") {
+    display.fillRect(0, 13, SCREEN_WIDTH, 20, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(2);
+    display.setCursor(16, 16);
+    display.print("WASPADA!");
+    display.setTextColor(SSD1306_WHITE);
+    beritaLine = "Berita: Ada Getaran!";
+  } else {
+    display.drawRect(0, 13, SCREEN_WIDTH, 20, SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(40, 16);
+    display.print("AMAN");
+    beritaLine = "Berita: Kondisi Aman";
+  }
+
+  // 3. Baris Berita / Informasi Singkat (pakai pesan custom MQTT jika ada)
+  display.setTextSize(1);
+  display.setCursor(0, 36);
+  if (customOledMsg.length() > 0) {
+    display.print(customOledMsg.substring(0, 21));
+  } else {
+    display.print(beritaLine);
+  }
+
+  // 4. Data Numerik RMS & Peak
+  char lineMetric[32];
+  snprintf(lineMetric, sizeof(lineMetric), "RMS:%.3fg PK:%.3fg", latestRms, peakRms);
+  display.setCursor(0, 46);
+  display.print(lineMetric);
+
+  // 5. Footer: Alamat IP ESP32
+  display.setCursor(0, 56);
+  if (WiFi.status() == WL_CONNECTED) {
+    display.print("IP:");
+    display.print(WiFi.localIP());
+  } else {
+    display.print("WiFi Terputus...");
+  }
+
+  display.display();
+}
+
 // Kalibrasi baseline gravitasi saat alat dalam kondisi diam
 void kalibrasiSensor() {
   if (!sensorReady) return;
-  Serial.println("[KALIBRASI] Jangan gerakkan sensor MPU6050...");
+  Serial.println("[KALIBRASI] Jangan gerakkan sensor ADXL345...");
+  oledShowMessage("KALIBRASI SENSOR", "Jangan gerakkan alat", "Mohon tunggu...");
 
   const int numSamples = 100;
   float totalA = 0.0f;
+  int validCount = 0;
   for (int i = 0; i < numSamples; i++) {
     int16_t rawX, rawY, rawZ;
-    mpu.getAcceleration(&rawX, &rawY, &rawZ);
-    float gx = rawX / ACCEL_SCALE_LSB_PER_G;
-    float gy = rawY / ACCEL_SCALE_LSB_PER_G;
-    float gz = rawZ / ACCEL_SCALE_LSB_PER_G;
-    totalA += sqrtf(gx * gx + gy * gy + gz * gz);
+    if (readADXL345Raw(rawX, rawY, rawZ)) {
+      float gx = rawX / ACCEL_SCALE_LSB_PER_G;
+      float gy = rawY / ACCEL_SCALE_LSB_PER_G;
+      float gz = rawZ / ACCEL_SCALE_LSB_PER_G;
+      totalA += sqrtf(gx * gx + gy * gy + gz * gz);
+      validCount++;
+    }
     delay(5);
   }
 
-  baselineG = totalA / numSamples;
-  peakRms   = 0.0f;
+  if (validCount > 0) {
+    baselineG = totalA / validCount;
+  }
+  peakRms = 0.0f;
   Serial.printf("[KALIBRASI] Selesai. Baseline gravitasi = %.4f g\n", baselineG);
 }
 
@@ -257,12 +475,116 @@ void connectWiFi() {
   }
 }
 
-// Mengirim data sensor ke server backend (Database SQLite) via HTTP POST JSON
+// ==================== KOMUNIKASI MQTT DUA ARAH ====================
+String extractJsonString(const String& json, const char* key) {
+  String pattern = String("\"") + key + "\":\"";
+  int start = json.indexOf(pattern);
+  if (start < 0) return "";
+  start += pattern.length();
+  int end = json.indexOf("\"", start);
+  if (end < 0) return "";
+  return json.substring(start, end);
+}
+
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  msg.reserve(length + 1);
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+  Serial.printf("[MQTT CMD] %s -> %s\n", topic, msg.c_str());
+
+  String cmd = extractJsonString(msg, "cmd");
+  if (cmd == "oled_msg") {
+    customOledMsg = extractJsonString(msg, "text");
+    updateOledDisplay();
+  } else if (cmd == "oled_auto") {
+    customOledMsg = "";
+    updateOledDisplay();
+  } else if (cmd == "test_alarm") {
+    String level = extractJsonString(msg, "level");
+    if (level == "BAHAYA" || level == "WASPADA") {
+      testAlarmMode = level;
+      currentStatus = level;
+    } else {
+      testAlarmMode = "";
+      currentStatus = classifyStatus(latestRms);
+    }
+    updateOledDisplay();
+  } else if (cmd == "threshold") {
+    int wIdx = msg.indexOf("\"warn\":");
+    int dIdx = msg.indexOf("\"danger\":");
+    if (wIdx >= 0 && dIdx >= 0) {
+      float newWarn   = msg.substring(wIdx + 7).toFloat();
+      float newDanger = msg.substring(dIdx + 9).toFloat();
+      if (newWarn > 0.005f && newDanger > newWarn && newDanger <= 4.0f) {
+        warnThreshold   = newWarn;
+        dangerThreshold = newDanger;
+        Serial.printf("[MQTT] Threshold diperbarui -> Waspada: %.3f g | Bahaya: %.3f g\n",
+                      warnThreshold, dangerThreshold);
+      }
+    }
+  } else if (cmd == "calibrate") {
+    kalibrasiSensor();
+    updateOledDisplay();
+  } else if (cmd == "reset_peak") {
+    peakRms = 0.0f;
+    updateOledDisplay();
+  } else if (cmd == "reboot") {
+    oledShowMessage("RESTART ESP32...", "Perintah dari Web", "Mohon tunggu...");
+    delay(600);
+    ESP.restart();
+  }
+}
+
+void ensureMqttConnected() {
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected()) return;
+
+  unsigned long now = millis();
+  if (now - lastMqttReconnect < 5000) return;
+  lastMqttReconnect = now;
+
+  String clientId = "esp32_getaran_" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  Serial.printf("[MQTT] Menghubungkan ke %s:%d...\n", MQTT_BROKER, MQTT_PORT);
+
+  if (mqttClient.connect(clientId.c_str(), nullptr, nullptr, MQTT_TOPIC_STATUS, 0, true, "OFFLINE")) {
+    Serial.println("[MQTT] Terhubung ke broker!");
+    mqttClient.publish(MQTT_TOPIC_STATUS, "ONLINE", true);
+    mqttClient.subscribe(MQTT_TOPIC_CMD);
+    Serial.printf("[MQTT] Subscribe perintah: %s\n", MQTT_TOPIC_CMD);
+  } else {
+    Serial.printf("[MQTT] Gagal konek (rc=%d), coba lagi 5 detik...\n", mqttClient.state());
+  }
+}
+
+void publishMqttTelemetry() {
+  if (!mqttClient.connected()) return;
+
+  String safeOled = customOledMsg;
+  safeOled.replace("\"", "'");
+
+  char payload[420];
+  snprintf(
+    payload, sizeof(payload),
+    "{\"rms\":%.4f,\"peak\":%.4f,\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f,"
+    "\"resultant\":%.4f,\"warnThreshold\":%.3f,\"dangerThreshold\":%.3f,"
+    "\"status\":\"%s\",\"oledMessage\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"uptimeSec\":%lu}",
+    latestRms, peakRms, latestAx, latestAy, latestAz, latestResultant,
+    warnThreshold, dangerThreshold, currentStatus.c_str(), safeOled.c_str(),
+    WiFi.RSSI(), WiFi.localIP().toString().c_str(), millis() / 1000UL
+  );
+  mqttClient.publish(MQTT_TOPIC_TELEMETRY, payload);
+}
+
+// Mengirim data sensor ke server PHP + MySQL (phpMyAdmin) via HTTP POST JSON
 void sendToDatabaseServer() {
-  if (SERVER_INGEST_URL[0] == '\0' || WiFi.status() != WL_CONNECTED) return;
+  if (SERVER_INGEST_URL[0] == '\0' || WiFi.status() != WL_CONNECTED) {
+    lastDbSyncOk = false;
+    return;
+  }
 
   HTTPClient http;
-  http.setTimeout(1000);
+  http.setTimeout(1200);
   http.begin(SERVER_INGEST_URL);
   http.addHeader("Content-Type", "application/json");
 
@@ -275,7 +597,23 @@ void sendToDatabaseServer() {
     currentStatus.c_str(), WiFi.RSSI(), WiFi.localIP().toString().c_str()
   );
 
-  http.POST(payload);
+  int httpCode = http.POST(payload);
+  lastDbSyncOk = (httpCode == 200);
+
+  // Sinkronkan batas threshold jika diubah dari Dashboard Website / MySQL
+  if (httpCode == 200) {
+    String resp = http.getString();
+    int wIdx = resp.indexOf("\"warnThreshold\":");
+    int dIdx = resp.indexOf("\"dangerThreshold\":");
+    if (wIdx >= 0 && dIdx >= 0) {
+      float newWarn   = resp.substring(wIdx + 16).toFloat();
+      float newDanger = resp.substring(dIdx + 18).toFloat();
+      if (newWarn > 0.005f && newDanger > newWarn && newDanger <= 4.0f) {
+        warnThreshold   = newWarn;
+        dangerThreshold = newDanger;
+      }
+    }
+  }
   http.end();
 }
 
@@ -288,7 +626,7 @@ void updateSensorSampling() {
   lastSampleTime = now;
 
   int16_t rawX, rawY, rawZ;
-  mpu.getAcceleration(&rawX, &rawY, &rawZ);
+  if (!readADXL345Raw(rawX, rawY, rawZ)) return;
 
   // Konversi nilai mentah menjadi percepatan (satuan gravitasi g)
   latestAx = rawX / ACCEL_SCALE_LSB_PER_G;
@@ -311,7 +649,9 @@ void updateSensorSampling() {
 
     currentStatus = classifyStatus(latestRms);
     pushHistory(latestRms);
+    publishMqttTelemetry();
     sendToDatabaseServer();
+    updateOledDisplay();
 
     // Tampilkan log ringkas di Serial Monitor
     Serial.printf("[SENSOR] RMS: %.4f g | Peak: %.4f g | X:%.2f Y:%.2f Z:%.2f | Status: %s\n",
@@ -351,27 +691,80 @@ void setup() {
   pinMode(LED_STATUS_PIN, OUTPUT);
   digitalWrite(LED_STATUS_PIN, LOW);
 
-  Serial.println("\n=== Sistem Monitoring Getaran Tanah IoT (ESP32 + MPU6050) ===");
+  Serial.println("\n=== Sistem Monitoring Getaran Tanah IoT (ESP32 + ADXL345 + OLED) ===");
 
-  // 1. Inisialisasi komunikasi I2C pada GPIO 21 (SDA) dan GPIO 22 (SCL)
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(400000);
+  // 1. Inisialisasi 2 jalur I2C terpisah:
+  //    Wire  (GPIO 21/22) -> OLED SSD1306
+  //    Wire1 (GPIO 18/19) -> Sensor ADXL345
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
+  Wire.setClock(100000);
+  Wire1.begin(ADXL_SDA_PIN, ADXL_SCL_PIN);
+  Wire1.setClock(100000);
 
-  // 2. Inisialisasi sensor MPU6050
-  mpu.initialize();
-  if (mpu.testConnection()) {
+  // Scan cepat kedua jalur I2C
+  Serial.print("[I2C0 OLED 21/22] Terdeteksi:");
+  int found0 = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf(" 0x%02X", addr);
+      found0++;
+    }
+  }
+  if (found0 == 0) Serial.print(" (tidak ada)");
+  Serial.println();
+
+  Serial.print("[I2C1 ADXL 18/19] Terdeteksi:");
+  int found1 = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire1.beginTransmission(addr);
+    if (Wire1.endTransmission() == 0) {
+      Serial.printf(" 0x%02X", addr);
+      found1++;
+    }
+  }
+  if (found1 == 0) Serial.print(" (tidak ada)");
+  Serial.println();
+
+  // 2. Inisialisasi layar OLED SSD1306 (coba 0x3C lalu 0x3D otomatis)
+  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    oledReady = true;
+    Serial.println("[OLED] Layar SSD1306 terdeteksi dan siap digunakan (I2C 0x3C).");
+    oledShowMessage("GETARAN IoT", "ESP32 + ADXL345", "Kelompok Cemara");
+    delay(1200);
+  } else if (display.begin(SSD1306_SWITCHCAPVCC, 0x3D)) {
+    oledReady = true;
+    Serial.println("[OLED] Layar SSD1306 terdeteksi dan siap digunakan (I2C 0x3D).");
+    oledShowMessage("GETARAN IoT", "ESP32 + ADXL345", "Kelompok Cemara");
+    delay(1200);
+  } else {
+    oledReady = false;
+    Serial.println("[OLED] Tidak terdeteksi pada alamat 0x3C maupun 0x3D (lanjut tanpa OLED).");
+  }
+
+  // 3. Inisialisasi sensor ADXL345 (I2C 0x53 / 0x1D)
+  if (initADXL345()) {
     sensorReady = true;
-    Serial.println("[MPU6050] Sensor terdeteksi dan siap digunakan (I2C 0x68).");
+    Serial.printf("[ADXL345] Sensor terdeteksi dan siap digunakan (I2C 0x%02X).\n", adxlAddr);
     kalibrasiSensor();
   } else {
     sensorReady = false;
-    Serial.println("[MPU6050] GAGAL terdeteksi! Periksa kabel VCC(3V3), GND, SDA(GPIO21), SCL(GPIO22).");
+    Serial.println("[ADXL345] GAGAL terdeteksi! Periksa kabel VCC(3V3/VIN), GND, SDA(GPIO18), SCL(GPIO19).");
+    oledShowMessage("ERROR ADXL345!", "Sensor tidak terbaca", "Cek SDA(18) SCL(19)");
+    delay(1500);
   }
 
-  // 3. Hubungkan ke jaringan Wi-Fi
+  // 4. Hubungkan ke jaringan Wi-Fi & siapkan MQTT
+  oledShowMessage("HUBUNGKAN WIFI...", WIFI_SSID, "Mohon tunggu...");
   connectWiFi();
 
-  // 4. Daftarkan rute HTTP WebServer & API JSON
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setBufferSize(512);
+  mqttClient.setCallback(onMqttMessage);
+  ensureMqttConnected();
+  updateOledDisplay();
+
+  // 5. Daftarkan rute HTTP WebServer & API JSON
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/data", HTTP_GET, handleApiData);
   server.on("/api/history", HTTP_GET, handleApiHistory);
@@ -392,6 +785,8 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  ensureMqttConnected();
+  mqttClient.loop();
   updateSensorSampling();
   updateStatusLed();
 

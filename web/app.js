@@ -2,13 +2,18 @@
   "use strict";
 
   const MAX_POINTS = 60;
-  const POLL_INTERVAL_MS = 500;
-  const FETCH_TIMEOUT_MS = 1800;
+  const POLL_INTERVAL_MS = 1500; // Fallback HTTP polling jika MQTT sedang tidak aktif
+  const FETCH_TIMEOUT_MS = 2000;
+  const DEVICE_OFFLINE_MS = 6500;
 
-  // State aplikasi
   const state = {
     connected: false,
-    espBaseUrl: "",
+    mqttConnected: false,
+    mqttClient: null,
+    mqttBroker: localStorage.getItem("mqtt_broker") || "wss://broker.emqx.io:8084/mqtt",
+    mqttPrefix: localStorage.getItem("mqtt_prefix") || "cemara/getaran",
+    lastMqttDataTs: 0,
+    lastDataSource: "",
     history: new Array(MAX_POINTS).fill(null),
     warnThreshold: 0.05,
     dangerThreshold: 0.15,
@@ -16,20 +21,20 @@
     lastStatus: "OFFLINE",
     lastAlertTs: 0,
     soundEnabled: false,
-    pollTimer: null,
+    alertFilter: "ALL",
     alertLogs: [],
   };
 
-  // Referensi elemen DOM
   const el = {
-    espHostInput: document.getElementById("espHostInput"),
-    btnConnect: document.getElementById("btnConnect"),
+    mqttBadge: document.getElementById("mqttBadge"),
     btnSoundToggle: document.getElementById("btnSoundToggle"),
+    btnPrintReport: document.getElementById("btnPrintReport"),
     statusBanner: document.getElementById("statusBanner"),
     statusTitle: document.getElementById("statusTitle"),
     statusDesc: document.getElementById("statusDesc"),
     rmsValue: document.getElementById("rmsValue"),
     sampleInfo: document.getElementById("sampleInfo"),
+    sourceBadge: document.getElementById("sourceBadge"),
     lastUpdateText: document.getElementById("lastUpdateText"),
     canvas: document.getElementById("vibrationChart"),
     valPeak: document.getElementById("valPeak"),
@@ -42,6 +47,27 @@
     connText: document.getElementById("connText"),
     btnResetPeak: document.getElementById("btnResetPeak"),
     btnCalibrate: document.getElementById("btnCalibrate"),
+    oledMsgForm: document.getElementById("oledMsgForm"),
+    inputOledMsg: document.getElementById("inputOledMsg"),
+    oledModeBadge: document.getElementById("oledModeBadge"),
+    btnOledAuto: document.getElementById("btnOledAuto"),
+    oledFeedback: document.getElementById("oledFeedback"),
+    btnTestWarn: document.getElementById("btnTestWarn"),
+    btnTestDanger: document.getElementById("btnTestDanger"),
+    btnTestOff: document.getElementById("btnTestOff"),
+    btnRebootEsp: document.getElementById("btnRebootEsp"),
+    inputMqttBroker: document.getElementById("inputMqttBroker"),
+    inputMqttPrefix: document.getElementById("inputMqttPrefix"),
+    btnReconnectMqtt: document.getElementById("btnReconnectMqtt"),
+    btnClearMqttLog: document.getElementById("btnClearMqttLog"),
+    mqttConsole: document.getElementById("mqttConsole"),
+    btnRefreshStats: document.getElementById("btnRefreshStats"),
+    statTotalReadings: document.getElementById("statTotalReadings"),
+    statAvgRms: document.getElementById("statAvgRms"),
+    statMaxPeak: document.getElementById("statMaxPeak"),
+    statWarnCount: document.getElementById("statWarnCount"),
+    statDangerCount: document.getElementById("statDangerCount"),
+    statLastDanger: document.getElementById("statLastDanger"),
     configForm: document.getElementById("configForm"),
     inputWarn: document.getElementById("inputWarn"),
     inputDanger: document.getElementById("inputDanger"),
@@ -52,7 +78,11 @@
     btnClearLog: document.getElementById("btnClearLog"),
   };
 
-  // AudioContext untuk alarm peringatan browser (tanpa file audio eksternal)
+  function apiUrl(phpFile) {
+    return "api/" + phpFile;
+  }
+
+  /* ================= AUDIO ALARM BROWSER ================= */
   let audioCtx = null;
   function playAlertBeep(isDanger) {
     if (!state.soundEnabled) return;
@@ -62,9 +92,7 @@
         if (!AudioCtor) return;
         audioCtx = new AudioCtor();
       }
-      if (audioCtx.state === "suspended") {
-        audioCtx.resume();
-      }
+      if (audioCtx.state === "suspended") audioCtx.resume();
       const now = audioCtx.currentTime;
       const pulses = isDanger ? 3 : 1;
       for (let i = 0; i < pulses; i++) {
@@ -79,35 +107,131 @@
         osc.start(now + i * 0.18);
         osc.stop(now + i * 0.18 + 0.15);
       }
-    } catch (_) {
-      // Abaikan jika browser memblokir autoplay audio
+    } catch (_) {}
+  }
+
+  /* ================= MQTT CONSOLE LOG ================= */
+  function appendMqttLog(text, type = "sys") {
+    if (!el.mqttConsole) return;
+    const div = document.createElement("div");
+    div.className = "mqtt-log-line mqtt-log-" + type;
+    const t = new Date().toLocaleTimeString("id-ID", { hour12: false });
+    div.textContent = "[" + t + "] " + text;
+    el.mqttConsole.prepend(div);
+    while (el.mqttConsole.children.length > 35) {
+      el.mqttConsole.removeChild(el.mqttConsole.lastChild);
     }
   }
 
-  function detectDefaultHost() {
-    const saved = localStorage.getItem("esp32_host");
-    if (window.location.protocol.startsWith("http") && window.location.host) {
-      // Halaman disajikan langsung oleh ESP32 atau server lokal Python
-      el.espHostInput.value = window.location.host;
-      state.espBaseUrl = "";
+  function setMqttBadge(mode, text) {
+    if (!el.mqttBadge) return;
+    el.mqttBadge.className = "mqtt-pill " + mode;
+    el.mqttBadge.textContent = text;
+  }
+
+  function showFeedback(targetEl, msg, isError = false) {
+    if (!targetEl) return;
+    targetEl.style.color = isError ? "#fca5a5" : "#86efac";
+    targetEl.textContent = msg;
+    setTimeout(() => {
+      if (targetEl.textContent === msg) targetEl.textContent = "";
+    }, 3800);
+  }
+
+  /* ================= MQTT CLIENT (TWO-WAY REAL-TIME) ================= */
+  function connectMqtt() {
+    if (typeof window.mqtt === "undefined") {
+      setMqttBadge("", "MQTT: Library offline");
+      appendMqttLog("Library MQTT.js tidak termuat (cek koneksi internet). Menggunakan mode HTTP XAMPP.", "sys");
       return;
     }
-    if (saved) {
-      el.espHostInput.value = saved;
-      state.espBaseUrl = normalizeBaseUrl(saved);
-    } else {
-      el.espHostInput.value = "192.168.1.50";
-      state.espBaseUrl = "http://192.168.1.50";
+
+    if (state.mqttClient) {
+      try { state.mqttClient.end(true); } catch (_) {}
+      state.mqttClient = null;
+    }
+
+    const brokerUrl = state.mqttBroker.trim();
+    const prefix = state.mqttPrefix.trim().replace(/\/+$/, "");
+    const clientId = "web_getaran_" + Math.random().toString(16).slice(2, 8);
+
+    setMqttBadge("connecting", "MQTT: Menghubungkan...");
+    appendMqttLog("Menghubungkan ke " + brokerUrl + " (prefix: " + prefix + ")...", "sys");
+
+    try {
+      const client = window.mqtt.connect(brokerUrl, {
+        clientId,
+        clean: true,
+        connectTimeout: 8000,
+        reconnectPeriod: 4000,
+      });
+
+      state.mqttClient = client;
+
+      client.on("connect", () => {
+        state.mqttConnected = true;
+        setMqttBadge("online", "MQTT: Terhubung");
+        const topicTelemetry = prefix + "/telemetry";
+        const topicStatus = prefix + "/status";
+        client.subscribe([topicTelemetry, topicStatus], (err) => {
+          if (!err) {
+            appendMqttLog("Subscribe ke " + topicTelemetry + " & " + topicStatus, "sys");
+          }
+        });
+      });
+
+      client.on("reconnect", () => {
+        state.mqttConnected = false;
+        setMqttBadge("connecting", "MQTT: Menyambung ulang...");
+      });
+
+      client.on("close", () => {
+        state.mqttConnected = false;
+        setMqttBadge("", "MQTT: Terputus");
+      });
+
+      client.on("error", (err) => {
+        appendMqttLog("Error MQTT: " + (err?.message || "koneksi gagal"), "sys");
+      });
+
+      client.on("message", (topic, message) => {
+        const str = message.toString();
+        if (topic === prefix + "/status") {
+          appendMqttLog("STATUS ESP32: " + str, "in");
+          if (str === "OFFLINE") {
+            setDisconnectedUI();
+          }
+          return;
+        }
+        if (topic === prefix + "/telemetry") {
+          try {
+            const data = JSON.parse(str);
+            state.lastMqttDataTs = Date.now();
+            state.lastDataSource = "MQTT Real-Time";
+            applySensorReading(data, "MQTT");
+            appendMqttLog("IN " + topic + " -> RMS:" + Number(data.rms || 0).toFixed(3) + "g [" + (data.status || "AMAN") + "]", "in");
+          } catch (_) {}
+        }
+      });
+    } catch (e) {
+      setMqttBadge("", "MQTT: Gagal");
+      appendMqttLog("Gagal inisialisasi MQTT: " + e.message, "sys");
     }
   }
 
-  function normalizeBaseUrl(raw) {
-    const trimmed = (raw || "").trim().replace(/\/+$/, "");
-    if (!trimmed) return "";
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
-    return "http://" + trimmed;
+  function publishMqttCommand(cmdObj) {
+    if (!state.mqttClient || !state.mqttConnected) {
+      return false;
+    }
+    const prefix = state.mqttPrefix.trim().replace(/\/+$/, "");
+    const topicCmd = prefix + "/cmd";
+    const payload = JSON.stringify(cmdObj);
+    state.mqttClient.publish(topicCmd, payload);
+    appendMqttLog("OUT " + topicCmd + " -> " + payload, "out");
+    return true;
   }
 
+  /* ================= UI UPDATE & BANNER ================= */
   function classifyStatus(rms, warn, danger) {
     if (rms >= danger) return "BAHAYA";
     if (rms >= warn) return "WASPADA";
@@ -120,7 +244,7 @@
 
     if (status === "OFFLINE") {
       el.statusTitle.textContent = "TIDAK TERHUBUNG";
-      el.statusDesc.textContent = "Pastikan perangkat dan ESP32 berada di jaringan WiFi yang sama.";
+      el.statusDesc.textContent = "Menunggu data dari ESP32 melalui MQTT atau Server XAMPP...";
     } else if (status === "AMAN") {
       el.statusTitle.textContent = "AMAN";
       el.statusDesc.textContent = "Kondisi normal — tidak terdeteksi getaran signifikan di sekitar sensor.";
@@ -145,50 +269,11 @@
     el.valDanger.textContent = "-";
     el.connDot.className = "status-dot";
     el.connText.textContent = "Koneksi ke ESP32 terputus";
+    if (el.sourceBadge) el.sourceBadge.textContent = "Sumber: terputus";
     drawChart();
   }
 
-  function pushAlertLog(status, rms) {
-    const now = Date.now();
-    // Cooldown 3 detik agar log peringatan di website tidak spam
-    if (status === state.lastStatus && now - state.lastAlertTs < 3000) return;
-    if (status !== "WASPADA" && status !== "BAHAYA") return;
-
-    state.lastAlertTs = now;
-    const timeStr = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-
-    state.alertLogs.unshift({ status, rms, timeStr });
-    if (state.alertLogs.length > 25) state.alertLogs.pop();
-    renderAlertLogs();
-    playAlertBeep(status === "BAHAYA");
-  }
-
-  function renderAlertLogs() {
-    if (state.alertLogs.length === 0) {
-      el.alertList.innerHTML = '<li class="alert-empty">Belum ada kejadian getaran melewati batas threshold.</li>';
-      return;
-    }
-    el.alertList.innerHTML = state.alertLogs
-      .map((item) => {
-        const cls = item.status === "BAHAYA" ? "badge-danger" : "badge-warn";
-        return (
-          '<li class="alert-item">' +
-          '<div class="alert-item-left">' +
-          '<span class="badge ' + cls + '">' + item.status + "</span>" +
-          '<span class="alert-time">' + item.timeStr + "</span>" +
-          "</div>" +
-          '<span class="alert-rms">' + item.rms.toFixed(3) + " g</span>" +
-          "</li>"
-        );
-      })
-      .join("");
-  }
-
-  function applySensorReading(data) {
+  function applySensorReading(data, via = "HTTP") {
     const rms = Math.max(0, Number(data.rms) || 0);
     const ax = Number(data.ax) || 0;
     const ay = Number(data.ay) || 0;
@@ -205,12 +290,26 @@
     const peak = typeof data.peak === "number" ? data.peak : Math.max(state.peak, rms);
     state.peak = peak;
 
+    if (!state.connected) {
+      state.connected = true;
+      el.inputWarn.value = state.warnThreshold.toFixed(2);
+      el.inputDanger.value = state.dangerThreshold.toFixed(2);
+    }
+
     state.history.push(rms);
     if (state.history.length > MAX_POINTS) state.history.shift();
 
     const status = data.status || classifyStatus(rms, state.warnThreshold, state.dangerThreshold);
     updateBanner(status, rms);
-    pushAlertLog(status, rms);
+
+    if ((status === "WASPADA" || status === "BAHAYA") && (status !== state.lastStatus || Date.now() - state.lastAlertTs > 3000)) {
+      state.lastAlertTs = Date.now();
+      playAlertBeep(status === "BAHAYA");
+      setTimeout(() => {
+        loadInitialAlerts();
+        loadStats();
+      }, 600);
+    }
     state.lastStatus = status;
 
     el.valPeak.textContent = peak.toFixed(3);
@@ -221,18 +320,28 @@
     el.valDanger.textContent = state.dangerThreshold.toFixed(2);
 
     el.sampleInfo.textContent =
-      "Interval " + POLL_INTERVAL_MS + " ms • Resultan A: " + resultant.toFixed(3) + " g";
+      "Interval 500 ms • Resultan A: " + resultant.toFixed(3) + " g";
     el.lastUpdateText.textContent =
       "Pembaruan: " + new Date().toLocaleTimeString("id-ID");
+
+    if (el.sourceBadge) {
+      el.sourceBadge.textContent = via === "MQTT" ? "Sumber: MQTT Real-Time" : "Sumber: PHP / MySQL";
+    }
+
+    if (el.oledModeBadge && typeof data.oledMessage === "string") {
+      el.oledModeBadge.textContent = data.oledMessage ? "OLED Custom: " + data.oledMessage : "Mode: Otomatis";
+    }
 
     el.connDot.className = "status-dot connected";
     const hostInfo = data.ip ? " (" + data.ip + ")" : "";
     const rssiInfo = typeof data.rssi === "number" ? " • RSSI " + data.rssi + " dBm" : "";
-    el.connText.textContent = "Terhubung ke ESP32" + hostInfo + rssiInfo;
+    el.connText.textContent = "Terhubung via " + via + hostInfo + rssiInfo;
 
     if (data.db && el.dbStatsBadge) {
       el.dbStatsBadge.textContent =
-        "Database SQLite • " +
+        "Database MySQL (" +
+        (data.db.dbName || "getaran_iot") +
+        ") • " +
         data.db.totalReadings +
         " rekaman • " +
         data.db.totalAlerts +
@@ -263,7 +372,6 @@
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
-    // Skala Y dinamis (minimum 0.24 g sesuai rancangan dashboard laporan)
     const validVals = state.history.filter((v) => v !== null);
     const maxData = validVals.length ? Math.max(...validVals) : 0;
     const yMax = Math.max(0.24, Math.ceil(Math.max(maxData, state.dangerThreshold * 1.35) / 0.06) * 0.06);
@@ -276,25 +384,20 @@
     const yDanger = yToPx(state.dangerThreshold);
     const yTop = yToPx(yMax);
 
-    // 3 Zona Warna Latar (Hijau = Aman, Kuning = Waspada, Merah = Bahaya)
     ctx.fillStyle = "rgba(22, 163, 74, 0.22)";
     ctx.fillRect(pad.left, yWarn, plotW, yZero - yWarn);
-
     ctx.fillStyle = "rgba(217, 119, 6, 0.20)";
     ctx.fillRect(pad.left, yDanger, plotW, yWarn - yDanger);
-
     ctx.fillStyle = "rgba(220, 38, 38, 0.22)";
     ctx.fillRect(pad.left, yTop, plotW, yDanger - yTop);
 
-    // Garis grid horizontal halus + label sumbu Y
     ctx.font = "11px " + getComputedStyle(document.body).fontFamily;
     ctx.fillStyle = "#9aa4b2";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
 
-    const ticks = 4;
-    for (let i = 0; i <= ticks; i++) {
-      const val = (yMax / ticks) * i;
+    for (let i = 0; i <= 4; i++) {
+      const val = (yMax / 4) * i;
       const py = yToPx(val);
       ctx.strokeStyle = "rgba(240, 246, 252, 0.07)";
       ctx.lineWidth = 1;
@@ -306,22 +409,18 @@
       ctx.fillText(val.toFixed(2), pad.left - 8, py);
     }
 
-    // Label satuan "g" di sudut kiri atas sumbu Y
     ctx.textAlign = "left";
     ctx.fillStyle = "#8b949e";
     ctx.fillText("g", 6, pad.top + 4);
 
-    // Garis putus-putus batas Waspada (kuning) & Bahaya (merah)
     ctx.save();
     ctx.setLineDash([6, 5]);
     ctx.lineWidth = 1.6;
-
     ctx.strokeStyle = "#eab308";
     ctx.beginPath();
     ctx.moveTo(pad.left, yWarn);
     ctx.lineTo(pad.left + plotW, yWarn);
     ctx.stroke();
-
     ctx.strokeStyle = "#ef4444";
     ctx.beginPath();
     ctx.moveTo(pad.left, yDanger);
@@ -329,7 +428,6 @@
     ctx.stroke();
     ctx.restore();
 
-    // Label sumbu X
     ctx.fillStyle = "#8b949e";
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
@@ -337,9 +435,7 @@
     ctx.textAlign = "right";
     ctx.fillText("sekarang", pad.left + plotW, pad.top + plotH + 9);
 
-    // Plot kurva data real-time
     if (validVals.length > 0) {
-      // Area gradien lembut di bawah garis
       ctx.beginPath();
       let started = false;
       let firstX = pad.left;
@@ -370,7 +466,6 @@
         ctx.fill();
         ctx.restore();
 
-        // Garis utama
         ctx.beginPath();
         started = false;
         for (let i = 0; i < MAX_POINTS; i++) {
@@ -391,7 +486,6 @@
         ctx.lineCap = "round";
         ctx.stroke();
 
-        // Titik aktif paling kanan
         const latestVal = state.history[MAX_POINTS - 1];
         if (latestVal !== null) {
           const dotColor =
@@ -412,7 +506,7 @@
     }
   }
 
-  /* ================= KOMUNIKASI HTTP KE ESP32 ================= */
+  /* ================= KOMUNIKASI HTTP KE PHP / MYSQL ================= */
   async function fetchWithTimeout(url, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -423,27 +517,26 @@
     }
   }
 
-  async function pollEsp32() {
+  async function pollHttpFallback() {
+    // Jika MQTT baru saja menerima data (< 3 detik), tidak perlu timpa dengan HTTP polling
+    if (Date.now() - state.lastMqttDataTs < 3000) {
+      return;
+    }
     try {
-      const res = await fetchWithTimeout(state.espBaseUrl + "/api/data");
+      const res = await fetchWithTimeout(apiUrl("data.php"));
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
-      if (!state.connected) {
-        state.connected = true;
-        el.inputWarn.value = (data.warnThreshold ?? state.warnThreshold).toFixed(2);
-        el.inputDanger.value = (data.dangerThreshold ?? state.dangerThreshold).toFixed(2);
-        loadInitialHistory();
-        loadInitialAlerts();
-      }
-      applySensorReading(data);
+      applySensorReading(data, "HTTP");
     } catch (_) {
-      setDisconnectedUI();
+      if (Date.now() - state.lastMqttDataTs > DEVICE_OFFLINE_MS) {
+        setDisconnectedUI();
+      }
     }
   }
 
   async function loadInitialHistory() {
     try {
-      const res = await fetchWithTimeout(state.espBaseUrl + "/api/history");
+      const res = await fetchWithTimeout(apiUrl("history.php"));
       if (!res.ok) return;
       const json = await res.json();
       if (Array.isArray(json.history) && json.history.length > 0) {
@@ -451,60 +544,95 @@
         state.history = padded.concat(json.history.slice(-MAX_POINTS));
         drawChart();
       }
-    } catch (_) {
-      // Abaikan jika endpoint history tidak tersedia
-    }
+    } catch (_) {}
   }
 
   async function loadInitialAlerts() {
     try {
-      const res = await fetchWithTimeout(state.espBaseUrl + "/api/alerts");
+      const res = await fetchWithTimeout(apiUrl("alerts.php"));
       if (!res.ok) return;
       const json = await res.json();
       if (Array.isArray(json.alerts)) {
         state.alertLogs = json.alerts.map((row) => ({
+          id: Number(row.id) || 0,
           status: row.status,
           rms: Number(row.rms) || 0,
           timeStr: row.created_at || "",
+          note: row.note || "",
         }));
         renderAlertLogs();
       }
-    } catch (_) {
-      // Abaikan jika berjalan standalone langsung dari ESP32 tanpa backend DB
-    }
+      if (json.db && el.dbStatsBadge) {
+        el.dbStatsBadge.textContent =
+          "Database MySQL (" +
+          (json.db.dbName || "getaran_iot") +
+          ") • " +
+          json.db.totalReadings +
+          " rekaman • " +
+          json.db.totalAlerts +
+          " peringatan";
+      }
+    } catch (_) {}
   }
 
-  function startLiveMode() {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
-    pollEsp32();
-    state.pollTimer = setInterval(pollEsp32, POLL_INTERVAL_MS);
+  async function loadStats() {
+    try {
+      const res = await fetchWithTimeout(apiUrl("stats.php"));
+      if (!res.ok) return;
+      const s = await res.json();
+      if (!s.ok) return;
+      el.statTotalReadings.textContent = s.totalReadings;
+      el.statAvgRms.textContent = Number(s.avgRms).toFixed(3);
+      el.statMaxPeak.textContent = Number(s.maxPeak).toFixed(3);
+      el.statWarnCount.textContent = s.warnCount;
+      el.statDangerCount.textContent = s.dangerCount;
+      el.statLastDanger.textContent = s.lastDangerAt ? s.lastDangerAt : "Belum ada";
+    } catch (_) {}
   }
 
-  function showFeedback(msg, isError = false) {
-    el.configFeedback.style.color = isError ? "#fca5a5" : "#86efac";
-    el.configFeedback.textContent = msg;
-    setTimeout(() => {
-      if (el.configFeedback.textContent === msg) el.configFeedback.textContent = "";
-    }, 3500);
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderAlertLogs() {
+    const filtered = state.alertLogs.filter((item) =>
+      state.alertFilter === "ALL" ? true : item.status === state.alertFilter
+    );
+
+    if (filtered.length === 0) {
+      el.alertList.innerHTML = '<li class="alert-empty">Belum ada kejadian sesuai filter ini.</li>';
+      return;
+    }
+
+    el.alertList.innerHTML = filtered
+      .map((item) => {
+        const cls = item.status === "BAHAYA" ? "badge-danger" : "badge-warn";
+        return (
+          '<li class="alert-item-wrap">' +
+          '<div class="alert-item-top">' +
+          '<div class="alert-item-left">' +
+          '<span class="badge ' + cls + '">' + escapeHtml(item.status) + "</span>" +
+          '<span class="alert-time">' + escapeHtml(item.timeStr) + "</span>" +
+          "</div>" +
+          '<span class="alert-rms">' + item.rms.toFixed(3) + " g</span>" +
+          "</div>" +
+          '<div class="alert-note-row">' +
+          "<span>" + escapeHtml(item.note || "Tanpa catatan") + "</span>" +
+          (item.id
+            ? '<button type="button" class="btn btn-sm btn-edit-note" data-id="' + item.id + '" data-note="' + escapeHtml(item.note) + '">Catatan</button>'
+            : "") +
+          "</div>" +
+          "</li>"
+        );
+      })
+      .join("");
   }
 
   /* ================= EVENT LISTENERS ================= */
-  el.btnConnect.addEventListener("click", () => {
-    const raw = el.espHostInput.value.trim();
-    if (!raw) {
-      showFeedback("Masukkan alamat IP ESP32 terlebih dahulu.", true);
-      return;
-    }
-    localStorage.setItem("esp32_host", raw);
-    state.espBaseUrl = normalizeBaseUrl(raw);
-    state.connected = false;
-    state.history = new Array(MAX_POINTS).fill(null);
-    startLiveMode();
-  });
-
   el.btnSoundToggle.addEventListener("click", () => {
     state.soundEnabled = !state.soundEnabled;
     el.btnSoundToggle.classList.toggle("active", state.soundEnabled);
@@ -513,28 +641,129 @@
     if (state.soundEnabled) playAlertBeep(false);
   });
 
+  el.btnPrintReport.addEventListener("click", () => window.print());
+
   el.btnResetPeak.addEventListener("click", async () => {
     state.peak = 0;
     el.valPeak.textContent = "0.000";
-    if (state.connected) {
-      try {
-        await fetchWithTimeout(state.espBaseUrl + "/api/reset-peak", { method: "POST" });
-      } catch (_) {}
-    }
+    publishMqttCommand({ cmd: "reset_peak" });
+    try {
+      await fetchWithTimeout(apiUrl("reset_peak.php"), { method: "POST" });
+    } catch (_) {}
   });
 
   el.btnCalibrate.addEventListener("click", async () => {
-    if (!state.connected) {
-      showFeedback("Hubungkan ke ESP32 terlebih dahulu untuk kalibrasi sensor.", true);
+    const sentMqtt = publishMqttCommand({ cmd: "calibrate" });
+    try {
+      await fetchWithTimeout(apiUrl("calibrate.php"), { method: "POST" });
+    } catch (_) {}
+    showFeedback(
+      el.configFeedback,
+      sentMqtt
+        ? "Perintah kalibrasi ADXL345 dikirim ke ESP32 via MQTT!"
+        : "MQTT belum terhubung; baseline MySQL direset.",
+      !sentMqtt
+    );
+  });
+
+  // Kirim berita custom ke OLED via MQTT
+  el.oledMsgForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const msg = el.inputOledMsg.value.trim();
+    if (!msg) {
+      showFeedback(el.oledFeedback, "Tulis pesan berita terlebih dahulu.", true);
       return;
     }
-    try {
-      const res = await fetchWithTimeout(state.espBaseUrl + "/api/calibrate", { method: "POST" });
-      if (!res.ok) throw new Error();
-      showFeedback("Kalibrasi nol sensor MPU6050 pada ESP32 berhasil.");
-    } catch (_) {
-      showFeedback("Gagal mengirim perintah kalibrasi ke ESP32.", true);
+    if (publishMqttCommand({ cmd: "oled_msg", text: msg })) {
+      el.oledModeBadge.textContent = "OLED Custom: " + msg;
+      showFeedback(el.oledFeedback, "Berita terkirim ke layar OLED via MQTT!");
+    } else {
+      showFeedback(el.oledFeedback, "MQTT belum terhubung ke broker.", true);
     }
+  });
+
+  el.btnOledAuto.addEventListener("click", () => {
+    if (publishMqttCommand({ cmd: "oled_auto" })) {
+      el.inputOledMsg.value = "";
+      el.oledModeBadge.textContent = "Mode: Otomatis";
+      showFeedback(el.oledFeedback, "Layar OLED dikembalikan ke mode otomatis.");
+    } else {
+      showFeedback(el.oledFeedback, "MQTT belum terhubung ke broker.", true);
+    }
+  });
+
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      el.inputOledMsg.value = btn.getAttribute("data-preset") || "";
+    });
+  });
+
+  // Kontrol & Simulasi Remote via MQTT
+  el.btnTestWarn.addEventListener("click", () => {
+    if (!publishMqttCommand({ cmd: "test_alarm", level: "WASPADA" })) {
+      showFeedback(el.oledFeedback, "MQTT belum terhubung.", true);
+    }
+  });
+  el.btnTestDanger.addEventListener("click", () => {
+    if (!publishMqttCommand({ cmd: "test_alarm", level: "BAHAYA" })) {
+      showFeedback(el.oledFeedback, "MQTT belum terhubung.", true);
+    }
+  });
+  el.btnTestOff.addEventListener("click", () => {
+    if (!publishMqttCommand({ cmd: "test_alarm", level: "OFF" })) {
+      showFeedback(el.oledFeedback, "MQTT belum terhubung.", true);
+    }
+  });
+  el.btnRebootEsp.addEventListener("click", () => {
+    if (!confirm("Restart ESP32 jarak jauh melalui MQTT?")) return;
+    publishMqttCommand({ cmd: "reboot" });
+  });
+
+  el.btnReconnectMqtt.addEventListener("click", () => {
+    state.mqttBroker = el.inputMqttBroker.value.trim();
+    state.mqttPrefix = el.inputMqttPrefix.value.trim();
+    localStorage.setItem("mqtt_broker", state.mqttBroker);
+    localStorage.setItem("mqtt_prefix", state.mqttPrefix);
+    connectMqtt();
+  });
+
+  el.btnClearMqttLog.addEventListener("click", () => {
+    el.mqttConsole.innerHTML = "";
+  });
+
+  el.btnRefreshStats.addEventListener("click", () => {
+    loadStats();
+    loadInitialAlerts();
+  });
+
+  // Filter riwayat peringatan
+  document.querySelectorAll(".filter-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".filter-tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.alertFilter = tab.getAttribute("data-filter") || "ALL";
+      renderAlertLogs();
+    });
+  });
+
+  // Edit catatan insiden ke MySQL
+  el.alertList.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".btn-edit-note");
+    if (!btn) return;
+    const id = Number(btn.getAttribute("data-id"));
+    const oldNote = btn.getAttribute("data-note") || "";
+    const newNote = prompt("Masukkan catatan insiden untuk disimpan ke phpMyAdmin:", oldNote);
+    if (newNote === null) return;
+    try {
+      const res = await fetchWithTimeout(apiUrl("update_alert_note.php"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, note: newNote }),
+      });
+      if (res.ok) {
+        loadInitialAlerts();
+      }
+    } catch (_) {}
   });
 
   el.configForm.addEventListener("submit", async (e) => {
@@ -543,7 +772,7 @@
     const danger = parseFloat(el.inputDanger.value);
 
     if (isNaN(warn) || isNaN(danger) || warn <= 0 || danger <= warn) {
-      showFeedback("Batas Bahaya harus lebih besar dari Batas Waspada.", true);
+      showFeedback(el.configFeedback, "Batas Bahaya harus lebih besar dari Batas Waspada.", true);
       return;
     }
 
@@ -553,45 +782,48 @@
     el.valDanger.textContent = danger.toFixed(2);
     drawChart();
 
-    if (state.connected) {
-      try {
-        const url =
-          state.espBaseUrl +
-          "/api/config?warn=" +
-          encodeURIComponent(warn.toFixed(3)) +
-          "&danger=" +
-          encodeURIComponent(danger.toFixed(3));
-        const res = await fetchWithTimeout(url, { method: "POST" });
-        if (!res.ok) throw new Error();
-        showFeedback("Threshold berhasil disimpan ke ESP32.");
-      } catch (_) {
-        showFeedback("Threshold diterapkan di browser, tetapi gagal dikirim ke ESP32.", true);
-      }
-    } else {
-      showFeedback("Batas threshold berhasil diperbarui.");
+    publishMqttCommand({ cmd: "threshold", warn: Number(warn.toFixed(3)), danger: Number(danger.toFixed(3)) });
+
+    try {
+      const url =
+        apiUrl("config.php") +
+        "?warn=" +
+        encodeURIComponent(warn.toFixed(3)) +
+        "&danger=" +
+        encodeURIComponent(danger.toFixed(3));
+      const res = await fetchWithTimeout(url, { method: "POST" });
+      if (!res.ok) throw new Error();
+      showFeedback(el.configFeedback, "Threshold disimpan ke MySQL & dikirim ke ESP32 via MQTT!");
+    } catch (_) {
+      showFeedback(el.configFeedback, "Terkirim via MQTT, tetapi gagal simpan ke MySQL.", true);
     }
   });
 
   if (el.btnExportCsv) {
     el.btnExportCsv.addEventListener("click", () => {
-      window.open(state.espBaseUrl + "/api/export.csv", "_blank");
+      window.open(apiUrl("export_csv.php"), "_blank");
     });
   }
 
   el.btnClearLog.addEventListener("click", async () => {
     state.alertLogs = [];
     renderAlertLogs();
-    if (state.connected) {
-      try {
-        await fetchWithTimeout(state.espBaseUrl + "/api/alerts/clear", { method: "POST" });
-      } catch (_) {}
-    }
+    try {
+      await fetchWithTimeout(apiUrl("clear_alerts.php"), { method: "POST" });
+      loadStats();
+    } catch (_) {}
   });
 
   window.addEventListener("resize", drawChart);
 
   // Inisialisasi awal
-  detectDefaultHost();
+  el.inputMqttBroker.value = state.mqttBroker;
+  el.inputMqttPrefix.value = state.mqttPrefix;
   drawChart();
-  startLiveMode();
+  loadInitialHistory();
+  loadInitialAlerts();
+  loadStats();
+  connectMqtt();
+  setInterval(pollHttpFallback, POLL_INTERVAL_MS);
+  setInterval(loadStats, 8000);
 })();

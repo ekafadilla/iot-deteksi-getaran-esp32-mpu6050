@@ -1,61 +1,52 @@
-# Sistem Deteksi Getaran Tanah Berbasis IoT (ESP32, MPU6050, Website & SQLite3)
+# Sistem Deteksi & Kontrol Getaran Tanah Berbasis IoT (ESP32, ADXL345, OLED SSD1306, MQTT, Website & MySQL/phpMyAdmin)
 
 **Kelompok Cemara — Program Studi D3 Teknik Informatika, Politeknik Negeri Indramayu (2026)**
 
-Prototipe sistem pemantauan getaran tanah berbasis Internet of Things (IoT) menggunakan mikrokontroler **ESP32** dan sensor **MPU6050 (6-Axis Accelerometer & Gyroscope)** yang menampilkan data secara *real-time* melalui **Dashboard Website** serta menyimpan riwayat pembacaan dan kejadian peringatan secara permanen pada **Database SQLite3**.
+Prototipe sistem pemantauan dan kontrol getaran tanah berbasis Internet of Things (IoT) menggunakan mikrokontroler **ESP32**, sensor **ADXL345 (3-Axis Digital Accelerometer)**, dan layar **OLED 0.96" SSD1306 (I2C)** sebagai penunjuk berita/peringatan langsung pada alat. Sistem menggunakan **MQTT** sebagai penghubung *real-time* dua arah antara ESP32 dan **Dashboard Website**, serta menyimpan riwayat data & catatan insiden pada **MySQL (phpMyAdmin / XAMPP)**.
 
 ## Arsitektur Sistem
 ```text
-MPU6050 (I2C) ──▶ ESP32 (Wi-Fi) ──▶ Server Python (HTTP/JSON) ──▶ SQLite3 Database
-                                              │
-                                              ▼
-                                 Dashboard Website (Browser)
+ADXL345 (I2C1: GPIO 18/19) ──┐                   ┌──▶ MQTT Broker (broker.emqx.io) ◀──▶ Dashboard Website (MQTT.js)
+                             ├──▶ ESP32 (Wi-Fi) ─┤          (Kontrol 2 Arah & OLED)
+OLED SSD1306 (I2C0: 21/22) ◀─┘                   └──▶ PHP REST API (XAMPP) ──▶ MySQL / phpMyAdmin (getaran_iot)
+     (Penunjuk Berita)
 ```
 
-## Struktur Repository
-```text
-iot-deteksi-getaran-esp32-mpu6050/
-├── esp32_getaran_mpu6050/
-│   ├── esp32_getaran_mpu6050.ino   # Firmware utama ESP32 (Arduino IDE)
-│   └── web_page.h                  # Antarmuka web tertanam (PROGMEM)
-├── web/
-│   ├── index.html                  # Dashboard monitoring real-time
-│   ├── style.css                   # Styling dark telemetry responsif
-│   └── app.js                      # Grafik Canvas 60 data, kalibrasi, & API client
-├── server/
-│   └── app_server.py               # Backend REST API Python 3 + SQLite3
-├── JALANKAN_SERVER.bat             # Launcher cepat untuk Windows
-├── .gitignore
-└── README.md
-```
+## Topik MQTT
+- **`cemara/getaran/telemetry`** *(ESP32 → Web)*: data sensor *real-time* (`rms`, `peak`, `ax`, `ay`, `az`, `status`, `oledMessage`, `rssi`, `ip`).
+- **`cemara/getaran/status`** *(ESP32 → Web, Retained / LWT)*: status `ONLINE` / `OFFLINE`.
+- **`cemara/getaran/cmd`** *(Web → ESP32)*: perintah jarak jauh (`oled_msg`, `oled_auto`, `test_alarm`, `threshold`, `calibrate`, `reset_peak`, `reboot`).
 
-## Mapping Pin Hardware (Protokol I2C)
-| Pin MPU6050 | Pin ESP32 | Warna Kabel | Fungsi |
+## Fitur Dashboard Website
+1. **Monitoring Real-Time via MQTT** (grafik 60 data, status banner 3 zona warna, alarm suara browser).
+2. **Kirim Berita Custom ke Layar OLED** langsung dari website (beserta tombol preset & kembali ke mode otomatis).
+3. **Kontrol & Simulasi Perangkat Jarak Jauh** via MQTT: Tes Alarm WASPADA/BAHAYA, Matikan Tes, Kalibrasi ADXL345, Reset Peak, dan Restart ESP32.
+4. **Live MQTT Console**: memantau lalu lintas pesan JSON masuk & perintah keluar secara langsung.
+5. **Statistik & Analisis MySQL**: total rekaman, rata-rata RMS, puncak tertinggi, jumlah WASPADA/BAHAYA, dan waktu bahaya terakhir.
+6. **Manajemen Riwayat Insiden**: filter (Semua / WASPADA / BAHAYA), edit **Catatan Insiden** ke phpMyAdmin, **Export CSV**, dan **Cetak Laporan**.
+
+## Mapping Pin Hardware (2 Jalur I2C Terpisah)
+| Komponen | Pin Modul | Pin ESP32 | Jalur I2C |
 | :--- | :--- | :--- | :--- |
-| `VCC` | `3V3` | Merah | Suplai tegangan kerja 3.3V |
-| `GND` | `GND` | Hitam | Referensi ground bersama |
-| `SDA` | `GPIO 21` | Biru | Jalur komunikasi data I2C |
-| `SCL` | `GPIO 22` | Kuning | Jalur komunikasi clock I2C |
-
-## Skema Basis Data SQLite3 (`database/getaran_iot.db`)
-1. **`sensor_readings`**: menyimpan riwayat pembacaan sensor (`id`, `created_at`, `rms`, `peak`, `ax`, `ay`, `az`, `resultant`, `status`, `source`).
-2. **`alert_events`**: menyimpan log permanen kejadian getaran **WASPADA** dan **BAHAYA** (`id`, `created_at`, `status`, `rms`, `peak`, `warn_threshold`, `danger_threshold`, `note`).
-3. **`system_config`**: menyimpan parameter batas deteksi (`warn_threshold` dan `danger_threshold`).
-
-## Klasifikasi Zona Getaran (Default)
-- **AMAN (Hijau):** `RMS < 0.05 g`
-- **WASPADA (Kuning):** `0.05 g ≤ RMS < 0.15 g`
-- **BAHAYA (Merah):** `RMS ≥ 0.15 g`
+| **OLED 0.96" SSD1306** | `VCC` | `3V3` | Power 3.3V |
+| **OLED 0.96" SSD1306** | `GND` | `GND` | Ground |
+| **OLED 0.96" SSD1306** | `SDA` | `GPIO 21` (`D21`) | `Wire` (I2C0, `0x3C`) |
+| **OLED 0.96" SSD1306** | `SCL` | `GPIO 22` (`D22`) | `Wire` (I2C0) |
+| **ADXL345** | `VCC` | `VIN` / `3V3` | Power (ada regulator 3.3V onboard) |
+| **ADXL345** | `GND` | `GND` | Ground |
+| **ADXL345** | `SDA` | `GPIO 18` (`D18`) | `Wire1` (I2C1, `0x53`) |
+| **ADXL345** | `SCL` | `GPIO 19` (`D19`) | `Wire1` (I2C1) |
 
 ## Cara Menjalankan
-### 1. Upload Firmware ke ESP32 (Arduino IDE)
-1. Instal board **ESP32 by Espressif Systems** dan library **MPU6050 by Electronic Cats**.
-2. Buka `esp32_getaran_mpu6050/esp32_getaran_mpu6050.ino`.
-3. Isi `WIFI_SSID`, `WIFI_PASSWORD`, dan `SERVER_INGEST_URL` (contoh: `http://192.168.1.10:8080/api/ingest`).
-4. Upload ke ESP32 dan cek alamat IP pada Serial Monitor (`115200 baud`).
+### 1. XAMPP & phpMyAdmin
+1. Jalankan **Apache** dan **MySQL** di XAMPP.
+2. Import `database/getaran_iot.sql` di `http://localhost/phpmyadmin`.
+3. Salin folder `web/` ke `C:\xampp\htdocs\getaran_iot\web\`.
 
-### 2. Jalankan Server Website & Database SQLite3
-1. Klik 2x `JALANKAN_SERVER.bat` (atau jalankan `python server/app_server.py`).
-2. Buka `http://localhost:8080` untuk Dashboard Monitoring, dan `http://localhost:8080/database` untuk melihat isi tabel SQLite3 secara langsung.
-
-> **Catatan Batasan:** Alat ini merupakan prototipe pemantauan getaran lokal pada titik pemasangan sensor, tidak memprediksi gempa bumi, dan tidak menggantikan informasi resmi dari BMKG.
+### 2. Upload Firmware ke ESP32 (Arduino IDE)
+1. Install library berikut via **Library Manager**:
+   - **Adafruit SSD1306** by Adafruit
+   - **Adafruit GFX Library** by Adafruit
+   - **PubSubClient** by Nick O'Leary
+2. Buka `esp32_getaran_mpu6050/esp32_getaran_mpu6050.ino`, pastikan `WIFI_SSID`, `WIFI_PASSWORD`, dan `SERVER_INGEST_URL` sesuai jaringan Anda, lalu **Upload**.
+3. Buka Dashboard di `http://localhost/getaran_iot/web/` dan phpMyAdmin di `http://localhost/phpmyadmin`.
